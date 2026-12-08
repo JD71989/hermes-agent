@@ -1,0 +1,27 @@
+name: Kraken Trading Layer CI
+
+on:
+  push:
+    branches:
+      - kraken-trading-layer-discovery
+    paths:
+      - "projects/kraken-trading-layer/**"
+  pull_request:
+    paths:
+      - "projects/kraken-trading-layer/**"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: projects/kraken-trading-layer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: pip install -e ".[dev]"
+      - run: pytest
+      - run: ruff check src tests
