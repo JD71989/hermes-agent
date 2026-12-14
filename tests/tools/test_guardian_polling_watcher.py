@@ -11,8 +11,6 @@ import asyncio
 
 import pytest
 
-os.chdir("C:\\Users\\jamie\\AppData\\Local\\hermes\\hermes-agent")
-
 
 # ---------------------------------------------------------------------------
 # Helpers (same pattern as test_guardian_health.py)
@@ -154,3 +152,10 @@ class TestGuardianPollingWatcherStructure:
 if __name__ == "__main__":
     # Allow running directly via: python -m pytest tests/tools/test_guardian_polling_watcher.py -v
     pass
+
+
+def test_guardian_auth_headers_fail_closed():
+    from gateway.run import _guardian_auth_headers
+    assert _guardian_auth_headers("") is None
+    assert _guardian_auth_headers("   ") is None
+    assert _guardian_auth_headers("test-secret") == {"Authorization": "Bearer test-secret"}

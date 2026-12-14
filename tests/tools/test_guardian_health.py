@@ -10,8 +10,6 @@ import sys
 
 import pytest
 
-os.chdir("C:\\Users\\jamie\\AppData\\Local\\hermes\\hermes-agent")
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -394,3 +392,26 @@ def test_telemetry_compatibility():
     raw_result = entry.handler({"type": "SYSTEM_HEALTH_CHECK", "requestId": "telemetry-test"})
     assert isinstance(raw_result, str), \
         "Handler must return a JSON string result"
+
+
+def test_tailscale_status_parses_cli_json_shape():
+    from tools.guardian_health import _parse_tailscale_status
+    parsed = _parse_tailscale_status({"Self": {"DNSName": "nitro.example.ts.net.",
+        "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"]}})
+    assert parsed == {"ip": "100.64.0.10", "dns_name": "nitro.example.ts.net."}
+
+
+def test_tailscale_status_handles_missing_ip():
+    from tools.guardian_health import _parse_tailscale_status
+    assert _parse_tailscale_status({"Self": {"DNSName": "host.example.ts.net"}}) == {
+        "ip": "", "dns_name": "host.example.ts.net"}
+
+
+def test_task_state_save_is_atomic_and_round_trips(tmp_path, monkeypatch):
+    from tools import guardian_health
+    state_path = tmp_path / "guardian_task_state.json"
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+    expected = {"completed_requests": {"req-atomic": {"ok": True}}, "acked_requests": {}}
+    guardian_health._save_task_state(expected)
+    assert json.loads(state_path.read_text(encoding="utf-8")) == expected
+    assert list(tmp_path.glob(".guardian_task_state.json.*.tmp")) == []

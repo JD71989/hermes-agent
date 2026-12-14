@@ -14,6 +14,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -44,18 +45,47 @@ def _load_task_state() -> Dict[str, Any]:
 
 
 def _save_task_state(state: Dict[str, Any]) -> None:
-    """Persist the task state to disk."""
+    """Atomically persist task state; raise if durability cannot be guaranteed."""
+    _guardian_task_state_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Optional[Path] = None
     try:
-        _guardian_task_state_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(_guardian_task_state_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-    except Exception as exc:
-        logger.debug("Failed to save guardian task state: %s", exc)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+            dir=str(_guardian_task_state_path.parent),
+            prefix=f".{_guardian_task_state_path.name}.", suffix=".tmp",
+            delete=False) as temp_file:
+            temp_path = Path(temp_file.name)
+            json.dump(state, temp_file, ensure_ascii=False)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, _guardian_task_state_path)
+    except Exception:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove temporary Guardian state file %s", temp_path)
+        logger.exception("Failed to atomically save Guardian task state")
+        raise
 
 
 # ---------------------------------------------------------------------------
 # Health check implementation
 # ---------------------------------------------------------------------------
+
+
+def _parse_tailscale_status(payload: Dict[str, Any]) -> Dict[str, str]:
+    """Extract the local Tailscale identity from the CLI JSON payload."""
+    if not isinstance(payload, dict):
+        raise ValueError("Tailscale status must be a JSON object")
+    self_status = payload.get("Self")
+    if not isinstance(self_status, dict):
+        raise ValueError("Tailscale status is missing Self")
+    ips = self_status.get("TailscaleIPs")
+    if not isinstance(ips, list):
+        ips = []
+    ip_address = next((ip for ip in ips if isinstance(ip, str) and ip), "")
+    dns_name = self_status.get("DNSName")
+    return {"ip": ip_address, "dns_name": dns_name if isinstance(dns_name, str) else ""}
 
 
 def _run_health_check() -> Dict[str, Any]:
@@ -166,15 +196,14 @@ def _run_health_check() -> Dict[str, Any]:
             timeout=5,
         )
         if result.returncode == 0:
-            import json as _json
-            ts = _json.loads(result.stdout)
-            if ts.DNS and ts.DNS[0].IP:
+            ts = _parse_tailscale_status(json.loads(result.stdout))
+            if ts["ip"]:
                 checks.append(
                     {
                         "subject": "tailscale",
                         "state": "ok",
-                        "version": ts.Self.DNSName or "connected",
-                        "detail": f"Tailscale IP: {ts.DNS[0].IP}",
+                        "version": ts["dns_name"] or "connected",
+                        "detail": f"Tailscale IP: {ts['ip']}",
                     }
                 )
             else:

@@ -476,9 +476,18 @@ def optimise_pipeline(
     Returns:
         Optimization suggestions dict
     """
-    leads = state.get("leads", [])
+    stored_leads = state.get("leads", {})
+    if isinstance(stored_leads, dict):
+        leads = list(stored_leads.values())
+    elif isinstance(stored_leads, list):
+        leads = stored_leads
+    else:
+        raise ValueError("Pipeline state 'leads' must be a dictionary or list")
+
     if not leads:
         return {"suggestions": [], "summary": "No leads to analyze"}
+    if any(not isinstance(lead, dict) for lead in leads):
+        raise ValueError("Pipeline state contains a malformed lead record")
 
     total = len(leads)
     qualified = sum(1 for l in leads if l.get("qualified"))

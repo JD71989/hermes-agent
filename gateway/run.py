@@ -6354,6 +6354,14 @@ class TurnRunner:
 
 
 
+def _guardian_auth_headers(secret: str) -> Optional[Dict[str, str]]:
+    """Return bearer headers only for a non-empty configured secret."""
+    token = secret.strip() if isinstance(secret, str) else ""
+    if not token:
+        return None
+    return {"Authorization": f"Bearer {token}"}
+
+
 class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, GatewaySlashCommandsMixin):
     """
     Main gateway controller.
@@ -12894,6 +12902,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         import json
         import os as _os
         from datetime import datetime
+        from urllib.parse import urlsplit
 
         # Polling interval (configurable via config.yaml)
         try:
@@ -12915,8 +12924,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             _gw_base = ""
 
-        secret = _os.getenv("GUARDIAN_HERMES_SECRET", "")
-        base_url = (_gw_base + "/api/public/hermes-commands") if _gw_base else ""
+        base_url = (_gw_base.rstrip("/") + "/api/public/hermes-commands") if _gw_base else ""
+        if base_url:
+            parsed_endpoint = urlsplit(base_url)
+            if (parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.netloc
+                or parsed_endpoint.username or parsed_endpoint.password
+                or parsed_endpoint.query or parsed_endpoint.fragment):
+                logger.error("Guardian polling disabled: configured endpoint URL is invalid")
+                base_url = ""
 
         backoff = 1.0
         max_backoff = 300.0
@@ -12930,22 +12945,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         while self._running:
             try:
-                # Build request headers with auth secret
-                headers: Dict[str, str] = {}
-                if secret:
-                    headers["Authorization"] = f"Bearer {secret}"
-
-                # Poll the Guardian command endpoint
-                import httpx
+                # Never poll a configured endpoint without bearer authentication.
                 if not base_url:
                     logger.debug("Guardian endpoint not configured; skipping poll")
                     await asyncio.sleep(poll_interval)
                     continue
+                headers = _guardian_auth_headers(_os.getenv("GUARDIAN_HERMES_SECRET", ""))
+                if headers is None:
+                    logger.error("Guardian polling blocked: GUARDIAN_HERMES_SECRET is not set")
+                    await asyncio.sleep(poll_interval)
+                    continue
 
+                import httpx
                 logger.debug("Polling Guardian commands endpoint: %s", base_url)
-                response = await httpx.AsyncClient().get(
-                    base_url, headers=headers, timeout=20.0,
-                )
+                async with httpx.AsyncClient() as client:
+                    response = await client.get(base_url, headers=headers, timeout=20.0)
 
                 if response.status_code != 200:
                     logger.warning(
@@ -12992,12 +13006,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 "submittedAt": datetime.utcnow().isoformat() + "Z",
                             }
                             try:
-                                submit_resp = await httpx.AsyncClient().post(
-                                    base_url,
-                                    json=submit_payload,
-                                    headers=headers,
-                                    timeout=30.0,
-                                )
+                                async with httpx.AsyncClient() as submit_client:
+                                    submit_resp = await submit_client.post(
+                                        base_url, json=submit_payload, headers=headers, timeout=30.0,
+                                    )
                                 if submit_resp.status_code == 200:
                                     logger.info(
                                         "Submitted guardian health check result for %s",
