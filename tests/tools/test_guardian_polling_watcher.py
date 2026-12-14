@@ -158,4 +158,43 @@ def test_guardian_auth_headers_fail_closed():
     from gateway.run import _guardian_auth_headers
     assert _guardian_auth_headers("") is None
     assert _guardian_auth_headers("   ") is None
-    assert _guardian_auth_headers("test-secret") == {"Authorization": "Bearer test-secret"}
+    assert _guardian_auth_headers("test-secret") == {"x-guardian-secret": "test-secret"}
+
+
+
+def test_guardian_result_payload_matches_api_contract():
+    from gateway.run import _guardian_result_payload
+
+    payload = _guardian_result_payload("123e4567-e89b-12d3-a456-426614174000", {
+        "ok": True,
+        "host": "NITRO5",
+        "checks": [
+            {"subject": "hermes", "state": "ok", "version": "0.21.3"},
+            {"subject": "tailscale", "state": "warn", "detail": "connected"},
+            {"subject": "storage", "state": "error", "detail": "low disk"},
+        ],
+    })
+
+    assert payload["requestId"] == "123e4567-e89b-12d3-a456-426614174000"
+    assert payload["ok"] is True
+    assert payload["host"] == "NITRO5"
+    assert payload["checks"] == [
+        {"subject": "hermes", "state": "up", "version": "0.21.3"},
+        {"subject": "tailscale-pc", "state": "unknown", "detail": "connected"},
+    ]
+
+
+def test_guardian_result_payload_requires_failure_reason():
+    from gateway.run import _guardian_result_payload
+
+    payload = _guardian_result_payload("123e4567-e89b-12d3-a456-426614174000", {
+        "ok": False,
+        "checks": [],
+    })
+
+    assert payload["failureReason"]
+    assert payload["checks"] == [{
+        "subject": "host",
+        "state": "unknown",
+        "detail": "No supported health checks were returned",
+    }]

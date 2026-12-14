@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -25,6 +26,7 @@ from tools.registry import registry
 from utils import env_var_enabled
 
 logger = logging.getLogger(__name__)
+_task_state_lock = threading.RLock()
 
 # ---------------------------------------------------------------------------
 # Idempotency state (persisted to HERMES_HOME)
@@ -34,38 +36,63 @@ _guardian_task_state_path = Path(get_hermes_home()) / "guardian_task_state.json"
 
 
 def _load_task_state() -> Dict[str, Any]:
-    """Load the persisted task state from disk (across restarts)."""
-    try:
-        if _guardian_task_state_path.exists():
-            with open(_guardian_task_state_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception as exc:
-        logger.debug("Failed to load guardian task state: %s", exc)
-    return {"completed_requests": {}, "acked_requests": {}}
+    """Load persisted task state, including results awaiting Guardian delivery."""
+    with _task_state_lock:
+        try:
+            if _guardian_task_state_path.exists():
+                with open(_guardian_task_state_path, "r", encoding="utf-8") as f:
+                    state = json.load(f)
+                    if not isinstance(state, dict):
+                        raise ValueError("Guardian task state must be an object")
+            else:
+                state = {}
+        except Exception as exc:
+            logger.warning("Failed to load guardian task state: %s", exc)
+            state = {}
+        state.setdefault("completed_requests", {})
+        state.setdefault("acked_requests", {})
+        state.setdefault("pending_results", {})
+        return state
 
 
 def _save_task_state(state: Dict[str, Any]) -> None:
     """Atomically persist task state; raise if durability cannot be guaranteed."""
-    _guardian_task_state_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-            dir=str(_guardian_task_state_path.parent),
-            prefix=f".{_guardian_task_state_path.name}.", suffix=".tmp",
-            delete=False) as temp_file:
-            temp_path = Path(temp_file.name)
-            json.dump(state, temp_file, ensure_ascii=False)
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-        os.replace(temp_path, _guardian_task_state_path)
-    except Exception:
-        if temp_path is not None:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Could not remove temporary Guardian state file %s", temp_path)
-        logger.exception("Failed to atomically save Guardian task state")
-        raise
+    with _task_state_lock:
+        _guardian_task_state_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                dir=str(_guardian_task_state_path.parent),
+                prefix=f".{_guardian_task_state_path.name}.", suffix=".tmp",
+                delete=False) as temp_file:
+                temp_path = Path(temp_file.name)
+                json.dump(state, temp_file, ensure_ascii=False)
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+            os.replace(temp_path, _guardian_task_state_path)
+        except Exception:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove temporary Guardian state file %s", temp_path)
+            logger.exception("Failed to atomically save Guardian task state")
+            raise
+
+
+def get_pending_guardian_results() -> Dict[str, Dict[str, Any]]:
+    """Return a snapshot of results that still need Guardian delivery."""
+    with _task_state_lock:
+        return dict(_load_task_state().get("pending_results", {}))
+
+
+def clear_pending_guardian_result(request_id: str) -> None:
+    """Remove a result from the retry outbox after Guardian confirms it."""
+    with _task_state_lock:
+        state = _load_task_state()
+        if request_id in state.get("pending_results", {}):
+            state["pending_results"].pop(request_id, None)
+            _save_task_state(state)
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +482,7 @@ def _run_health_check() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+def _handle_guardian_health_check_locked(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
     """Handle the SYSTEM_HEALTH_CHECK command from Guardian.
 
     This is the handler called by the tool registry when Guardian posts
@@ -513,6 +540,7 @@ def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs
             "error": f"Health check execution failed: {e}",
             "failureReason": str(e),
         }
+        state.setdefault("pending_results", {})[request_id] = state["completed_requests"][request_id]
         _save_task_state(state)
         return json.dumps({"ok": False, "failureReason": f"Health check execution failed: {e}"})
 
@@ -531,11 +559,18 @@ def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs
 
     # Persist as completed for idempotency
     state.setdefault("completed_requests", {})[request_id] = response
+    state.setdefault("pending_results", {})[request_id] = response
     # Remove from acked if it was there
     state.setdefault("acked_requests", {}).pop(request_id, None)
     _save_task_state(state)
 
     return json.dumps(response)
+
+
+def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+    """Serialize local task execution and state updates."""
+    with _task_state_lock:
+        return _handle_guardian_health_check_locked(args, **kwargs)
 
 
 # ---------------------------------------------------------------------------

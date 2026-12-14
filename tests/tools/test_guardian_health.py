@@ -415,3 +415,21 @@ def test_task_state_save_is_atomic_and_round_trips(tmp_path, monkeypatch):
     guardian_health._save_task_state(expected)
     assert json.loads(state_path.read_text(encoding="utf-8")) == expected
     assert list(tmp_path.glob(".guardian_task_state.json.*.tmp")) == []
+
+
+
+def test_pending_guardian_result_outbox_round_trip(tmp_path, monkeypatch):
+    from tools import guardian_health
+
+    state_path = tmp_path / "guardian_task_state.json"
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+    request_id = "123e4567-e89b-12d3-a456-426614174000"
+    result = {"ok": True, "host": "NITRO5", "checks": []}
+
+    state = guardian_health._load_task_state()
+    state.setdefault("pending_results", {})[request_id] = result
+    guardian_health._save_task_state(state)
+
+    assert guardian_health.get_pending_guardian_results()[request_id] == result
+    guardian_health.clear_pending_guardian_result(request_id)
+    assert request_id not in guardian_health.get_pending_guardian_results()
