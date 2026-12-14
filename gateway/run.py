@@ -6359,14 +6359,6 @@ class TurnRunner:
 
 
 def _guardian_auth_headers(secret: str) -> Optional[Dict[str, str]]:
-    """Return bearer headers only for a non-empty configured secret."""
-    token = secret.strip() if isinstance(secret, str) else ""
-    if not token:
-        return None
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _guardian_auth_headers(secret: str) -> Optional[Dict[str, str]]:
     """Return the shared-secret header required by Guardian's public API."""
     token = secret.strip() if isinstance(secret, str) else ""
     if not token:
@@ -12937,15 +12929,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         Polls ``/api/public/hermes-commands`` at a configured interval
         (``guardian.poll_interval_seconds`` from config.yaml, default 30s).
-        When ``SYSTEM_HEALTH_CHECK`` commands are returned, invokes the
-        existing ``handle_guardian_health_check`` handler and submits the
-        result back to Guardian via ACK.
+        When ``SYSTEM_HEALTH_CHECK`` commands are returned, explicitly ACKs
+        receipt, runs the fixed read-only health check, and submits the result
+        through Guardian's ``?action=result`` contract.
 
-        Handles transient network/Guardian failures with exponential backoff.
-        Relies on ``handle_guardian_health_check``'s built-in persistence
-        (via ``HERMES_HOME/guardian_task_state.json``) for idempotency —
-        duplicate deliveries of the same ``requestId`` are automatically
-        deduplicated by the handler's internal state management.
+        Results are durably queued in ``HERMES_HOME/guardian_task_state.json``
+        and retried after transient delivery failures or process restarts.
 
         Shuts down cleanly when ``self._running`` becomes False.
         """

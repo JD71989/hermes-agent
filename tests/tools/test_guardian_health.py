@@ -433,3 +433,13 @@ def test_pending_guardian_result_outbox_round_trip(tmp_path, monkeypatch):
     assert guardian_health.get_pending_guardian_results()[request_id] == result
     guardian_health.clear_pending_guardian_result(request_id)
     assert request_id not in guardian_health.get_pending_guardian_results()
+
+
+def test_load_task_state_fails_closed_on_corrupt_file(tmp_path, monkeypatch):
+    from tools import guardian_health
+    state_path = tmp_path / "guardian_task_state.json"
+    state_path.write_text("{invalid-json", encoding="utf-8")
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+
+    with pytest.raises(RuntimeError, match="cannot be read safely"):
+        guardian_health._load_task_state()

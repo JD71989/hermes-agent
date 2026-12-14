@@ -38,16 +38,16 @@ _guardian_task_state_path = Path(get_hermes_home()) / "guardian_task_state.json"
 def _load_task_state() -> Dict[str, Any]:
     """Load persisted task state, including results awaiting Guardian delivery."""
     with _task_state_lock:
-        try:
-            if _guardian_task_state_path.exists():
+        if _guardian_task_state_path.exists():
+            try:
                 with open(_guardian_task_state_path, "r", encoding="utf-8") as f:
                     state = json.load(f)
-                    if not isinstance(state, dict):
-                        raise ValueError("Guardian task state must be an object")
-            else:
-                state = {}
-        except Exception as exc:
-            logger.warning("Failed to load guardian task state: %s", exc)
+                if not isinstance(state, dict):
+                    raise ValueError("Guardian task state must be a JSON object")
+            except Exception as exc:
+                logger.exception("Guardian task state is unreadable; refusing to discard it")
+                raise RuntimeError("Guardian task state cannot be read safely") from exc
+        else:
             state = {}
         state.setdefault("completed_requests", {})
         state.setdefault("acked_requests", {})
@@ -606,3 +606,13 @@ registry.register(
     requires_env=["GUARDIAN_HERMES_SECRET"],
     description="Guardian health check execution",
 )
+
+
+def test_load_task_state_fails_closed_on_corrupt_file(tmp_path, monkeypatch):
+    from tools import guardian_health
+    state_path = tmp_path / "guardian_task_state.json"
+    state_path.write_text("{invalid-json", encoding="utf-8")
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+
+    with pytest.raises(RuntimeError, match="cannot be read safely"):
+        guardian_health._load_task_state()
