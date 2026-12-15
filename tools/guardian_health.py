@@ -325,7 +325,7 @@ def _run_health_check() -> Dict[str, Any]:
         import os as _os
         try:
             # Try reading /proc/meminfo (Linux)
-            with open("/proc/meminfo", "r") as f:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
                 meminfo = f.read()
             total_kb = None
             free_kb = None
