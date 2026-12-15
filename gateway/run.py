@@ -13050,6 +13050,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             continue
 
                         try:
+                            # Execute and durably persist the result BEFORE ACK. If Hermes
+                            # stops after ACK, the local outbox can still deliver the result
+                            # after restart; if ACK fails, the command can be safely retried.
+                            raw_result = handle_guardian_health_check({
+                                "type": "SYSTEM_HEALTH_CHECK",
+                                "requestId": request_id,
+                            })
+                            result = json.loads(raw_result)
+                            if result.get("already_acked"):
+                                logger.warning(
+                                    "Guardian request %s is marked acknowledged without a local result; operator recovery is required",
+                                    request_id,
+                                )
+                                continue
+
                             ack_response = await client.post(
                                 base_url + "?action=ack",
                                 json={"requestId": request_id, "note": "received by Hermes agent"},
@@ -13061,20 +13076,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 "ACKNOWLEDGED", "ALREADY_ACKNOWLEDGED"
                             }:
                                 logger.error(
-                                    "Guardian ACK rejected for %s: HTTP %d (%s)",
+                                    "Guardian ACK rejected for %s: HTTP %d (%s); result remains queued",
                                     request_id, ack_response.status_code, ack_status,
-                                )
-                                continue
-
-                            raw_result = handle_guardian_health_check({
-                                "type": "SYSTEM_HEALTH_CHECK",
-                                "requestId": request_id,
-                            })
-                            result = json.loads(raw_result)
-                            if result.get("already_acked"):
-                                logger.warning(
-                                    "Guardian request %s is acknowledged but has no local result; operator recovery is required",
-                                    request_id,
                                 )
                                 continue
 
