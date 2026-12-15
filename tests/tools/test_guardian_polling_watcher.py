@@ -198,3 +198,16 @@ def test_guardian_result_payload_requires_failure_reason():
         "state": "unknown",
         "detail": "No supported health checks were returned",
     }]
+
+def test_guardian_result_is_persisted_before_ack():
+    """The local retry outbox must be populated before Guardian ACK succeeds."""
+    import inspect
+    from gateway.run import GatewayRunner
+
+    source = inspect.getsource(GatewayRunner._guardian_polling_watcher)
+    persist_index = source.index("raw_result = handle_guardian_health_check")
+    ack_index = source.index('base_url + "?action=ack"')
+    assert persist_index < ack_index, (
+        "Guardian health result must be persisted locally before acknowledging the task"
+    )
+
