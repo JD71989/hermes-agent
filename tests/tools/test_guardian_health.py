@@ -443,3 +443,24 @@ def test_load_task_state_fails_closed_on_corrupt_file(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="cannot be read safely"):
         guardian_health._load_task_state()
+
+
+
+def test_completed_legacy_request_is_backfilled_into_pending_outbox(tmp_path, monkeypatch):
+    from tools import guardian_health
+
+    state_path = tmp_path / "guardian_task_state.json"
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+    prior_result = {"ok": True, "host": "NITRO5", "checks": []}
+    guardian_health._save_task_state({
+        "completed_requests": {"legacy-request": prior_result},
+        "acked_requests": {},
+    })
+
+    returned = json.loads(guardian_health.handle_guardian_health_check({
+        "type": "SYSTEM_HEALTH_CHECK",
+        "requestId": "legacy-request",
+    }))
+
+    assert returned == prior_result
+    assert guardian_health.get_pending_guardian_results()["legacy-request"] == prior_result
