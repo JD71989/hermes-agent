@@ -66,7 +66,11 @@ from agent.turn_context import (
 )
 from hermes_cli.config import _is_ssh_remote_tilde_cwd, cfg_get
 from hermes_cli.fallback_config import get_fallback_chain
-from tools.guardian_health import handle_guardian_health_check
+from tools.guardian_health import (
+    clear_pending_guardian_result,
+    get_pending_guardian_results,
+    handle_guardian_health_check,
+)
 
 # --- Agent cache tuning ---------------------------------------------------
 # Bounds the per-session AIAgent cache to prevent unbounded growth in
@@ -6352,6 +6356,52 @@ class TurnRunner:
             "agent_persisted": (ctx.result_holder[0].get("agent_persisted", True) if ctx.result_holder[0] else True),
         }
 
+
+
+def _guardian_auth_headers(secret: str) -> Optional[Dict[str, str]]:
+    """Return the shared-secret header required by Guardian's public API."""
+    token = secret.strip() if isinstance(secret, str) else ""
+    if not token:
+        return None
+    return {"x-guardian-secret": token}
+
+
+def _guardian_result_payload(request_id: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    """Translate local health output into Guardian's validated result contract."""
+    allowed_subjects = {"hermes", "ollama", "cua", "tailscale-pc", "host"}
+    subject_aliases = {"tailscale": "tailscale-pc"}
+    state_aliases = {"ok": "up", "up": "up", "error": "down", "down": "down"}
+    checks = []
+    for check in result.get("checks", []):
+        if not isinstance(check, dict):
+            continue
+        subject = subject_aliases.get(check.get("subject"), check.get("subject"))
+        if subject not in allowed_subjects:
+            continue
+        item: Dict[str, Any] = {
+            "subject": subject,
+            "state": state_aliases.get(check.get("state"), "unknown"),
+        }
+        if check.get("version") is not None:
+            item["version"] = str(check["version"])[:60]
+        if check.get("detail") is not None:
+            item["detail"] = str(check["detail"])[:300]
+        checks.append(item)
+    if not checks:
+        checks.append({
+            "subject": "host",
+            "state": "unknown",
+            "detail": "No supported health checks were returned",
+        })
+    ok = result.get("ok") is True
+    payload: Dict[str, Any] = {"requestId": request_id, "ok": ok, "checks": checks}
+    if result.get("host") is not None:
+        payload["host"] = str(result["host"])[:120]
+    if not ok:
+        payload["failureReason"] = str(
+            result.get("failureReason") or result.get("error") or "Health check reported failure"
+        )[:500]
+    return payload
 
 
 class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, GatewaySlashCommandsMixin):
@@ -12879,21 +12929,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         Polls ``/api/public/hermes-commands`` at a configured interval
         (``guardian.poll_interval_seconds`` from config.yaml, default 30s).
-        When ``SYSTEM_HEALTH_CHECK`` commands are returned, invokes the
-        existing ``handle_guardian_health_check`` handler and submits the
-        result back to Guardian via ACK.
+        When ``SYSTEM_HEALTH_CHECK`` commands are returned, runs and
+        durably persists the fixed read-only health check before ACK, then
+        submits the result through Guardian's ``?action=result`` contract.
 
-        Handles transient network/Guardian failures with exponential backoff.
-        Relies on ``handle_guardian_health_check``'s built-in persistence
-        (via ``HERMES_HOME/guardian_task_state.json``) for idempotency —
-        duplicate deliveries of the same ``requestId`` are automatically
-        deduplicated by the handler's internal state management.
+        Results are durably queued in ``HERMES_HOME/guardian_task_state.json``
+        and retried after transient delivery failures or process restarts.
 
         Shuts down cleanly when ``self._running`` becomes False.
         """
         import json
         import os as _os
-        from datetime import datetime
+        from urllib.parse import urlsplit
 
         # Polling interval (configurable via config.yaml)
         try:
@@ -12915,8 +12962,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             _gw_base = ""
 
-        secret = _os.getenv("GUARDIAN_HERMES_SECRET", "")
-        base_url = (_gw_base + "/api/public/hermes-commands") if _gw_base else ""
+        base_url = (_gw_base.rstrip("/") + "/api/public/hermes-commands") if _gw_base else ""
+        if base_url:
+            parsed_endpoint = urlsplit(base_url)
+            if (
+                parsed_endpoint.scheme not in ("http", "https")
+                or not parsed_endpoint.netloc
+                or parsed_endpoint.username
+                or parsed_endpoint.password
+                or parsed_endpoint.query
+                or parsed_endpoint.fragment
+            ):
+                logger.error("Guardian polling disabled: configured endpoint URL is invalid")
+                base_url = ""
 
         backoff = 1.0
         max_backoff = 300.0
@@ -12930,106 +12988,129 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         while self._running:
             try:
-                # Build request headers with auth secret
-                headers: Dict[str, str] = {}
-                if secret:
-                    headers["Authorization"] = f"Bearer {secret}"
-
-                # Poll the Guardian command endpoint
-                import httpx
                 if not base_url:
                     logger.debug("Guardian endpoint not configured; skipping poll")
                     await asyncio.sleep(poll_interval)
                     continue
 
-                logger.debug("Polling Guardian commands endpoint: %s", base_url)
-                response = await httpx.AsyncClient().get(
-                    base_url, headers=headers, timeout=20.0,
-                )
-
-                if response.status_code != 200:
-                    logger.warning(
-                        "Guardian commands endpoint returned %d: %s",
-                        response.status_code,
-                        response.text[:200] if response.text else "",
-                    )
-                    backoff = min(max_backoff, backoff * 2)
-                    await asyncio.sleep(poll_interval + backoff * jitter)
+                headers = _guardian_auth_headers(_os.getenv("GUARDIAN_HERMES_SECRET", ""))
+                if headers is None:
+                    logger.error("Guardian polling blocked: GUARDIAN_HERMES_SECRET is not set")
+                    await asyncio.sleep(poll_interval)
                     continue
 
-                data = response.json()
-                commands = data.get("commands", []) if isinstance(data, dict) else []
-
-                for cmd in commands:
-                    cmd_type = cmd.get("type", "")
-                    request_id = cmd.get("requestId", "")
-
-                    if cmd_type == "SYSTEM_HEALTH_CHECK" and request_id:
-                        # Invoke the existing guardian_health handler.
-                        # The handler has built-in idempotency: it persists state
-                        # to HERMES_HOME/guardian_task_state.json and returns
-                        # {"ok": True, "already_acked": True} for duplicate
-                        # deliveries, or the actual result for new requests.
+                import httpx
+                async with httpx.AsyncClient() as client:
+                    # Retry results saved locally before a previous delivery attempt.
+                    for pending_id, pending_result in get_pending_guardian_results().items():
                         try:
-                            handler_args = {"type": "SYSTEM_HEALTH_CHECK", "requestId": request_id}
-                            raw_result = handle_guardian_health_check(handler_args)
-                            result = json.loads(raw_result)
+                            pending_payload = _guardian_result_payload(pending_id, pending_result)
+                            pending_response = await client.post(
+                                base_url + "?action=result",
+                                json=pending_payload,
+                                headers=headers,
+                                timeout=30.0,
+                            )
+                            pending_status = pending_response.json().get("status", "")
+                            if pending_response.status_code == 200 and pending_status in {
+                                "COMPLETED", "FAILED", "ALREADY_COMPLETED"
+                            }:
+                                clear_pending_guardian_result(pending_id)
+                                logger.info("Guardian accepted pending result for %s (%s)", pending_id, pending_status)
+                            else:
+                                logger.warning(
+                                    "Guardian pending result for %s not accepted: HTTP %d (%s)",
+                                    pending_id, pending_response.status_code, pending_status,
+                                )
+                        except Exception as pending_error:
+                            logger.error(
+                                "Guardian pending result delivery failed for %s: %s",
+                                pending_id, pending_error, exc_info=True,
+                            )
 
-                            # If the handler returned already_acked, skip submission
-                            # (the result was already ACK'd in a previous cycle).
+                    logger.debug("Polling Guardian commands endpoint: %s", base_url)
+                    response = await client.get(base_url, headers=headers, timeout=20.0)
+                    if response.status_code != 200:
+                        logger.warning(
+                            "Guardian commands endpoint returned %d: %s",
+                            response.status_code,
+                            response.text[:200] if response.text else "",
+                        )
+                        backoff = min(max_backoff, backoff * 2)
+                        await asyncio.sleep(poll_interval + backoff * jitter)
+                        continue
+
+                    data = response.json()
+                    commands = data.get("commands", []) if isinstance(data, dict) else []
+                    for cmd in commands:
+                        if not isinstance(cmd, dict):
+                            continue
+                        request_id = cmd.get("requestId", "")
+                        if cmd.get("type") != "SYSTEM_HEALTH_CHECK" or not request_id:
+                            continue
+
+                        try:
+                            # Execute and durably persist the result BEFORE ACK. If Hermes
+                            # stops after ACK, the local outbox can still deliver the result
+                            # after restart; if ACK fails, the command can be safely retried.
+                            raw_result = handle_guardian_health_check({
+                                "type": "SYSTEM_HEALTH_CHECK",
+                                "requestId": request_id,
+                            })
+                            result = json.loads(raw_result)
                             if result.get("already_acked"):
-                                logger.debug(
-                                    "Guardian request %s already ACK'd, skipping resubmission",
+                                logger.warning(
+                                    "Guardian request %s is marked acknowledged without a local result; operator recovery is required",
                                     request_id,
                                 )
                                 continue
 
-                            # Submit the result back to Guardian
-                            submit_payload = {
-                                "type": "SYSTEM_HEALTH_CHECK_RESULT",
-                                "requestId": request_id,
-                                "result": result,
-                                "submittedAt": datetime.utcnow().isoformat() + "Z",
-                            }
-                            try:
-                                submit_resp = await httpx.AsyncClient().post(
-                                    base_url,
-                                    json=submit_payload,
-                                    headers=headers,
-                                    timeout=30.0,
-                                )
-                                if submit_resp.status_code == 200:
-                                    logger.info(
-                                        "Submitted guardian health check result for %s",
-                                        request_id,
-                                    )
-                                else:
-                                    logger.warning(
-                                        "Guardian result submission returned %d: %s",
-                                        submit_resp.status_code,
-                                        submit_resp.text[:200] if submit_resp.text else "",
-                                    )
-                            except Exception as submit_e:
+                            ack_response = await client.post(
+                                base_url + "?action=ack",
+                                json={"requestId": request_id, "note": "received by Hermes agent"},
+                                headers=headers,
+                                timeout=20.0,
+                            )
+                            ack_status = ack_response.json().get("status", "")
+                            if ack_response.status_code != 200 or ack_status not in {
+                                "ACKNOWLEDGED", "ALREADY_ACKNOWLEDGED"
+                            }:
                                 logger.error(
-                                    "Guardian result submission failed for %s: %s",
-                                    request_id,
-                                    submit_e,
-                                    exc_info=True,
+                                    "Guardian ACK rejected for %s: HTTP %d (%s); result remains queued",
+                                    request_id, ack_response.status_code, ack_status,
                                 )
-                        except Exception as handler_e:
+                                continue
+
+                            # The handler durably stores the result in the local retry outbox.
+                            result_payload = _guardian_result_payload(request_id, result)
+                            result_response = await client.post(
+                                base_url + "?action=result",
+                                json=result_payload,
+                                headers=headers,
+                                timeout=30.0,
+                            )
+                            result_status = result_response.json().get("status", "")
+                            if result_response.status_code == 200 and result_status in {
+                                "COMPLETED", "FAILED", "ALREADY_COMPLETED"
+                            }:
+                                clear_pending_guardian_result(request_id)
+                                logger.info(
+                                    "Guardian accepted health result for %s (%s)",
+                                    request_id, result_status,
+                                )
+                            else:
+                                logger.warning(
+                                    "Guardian result not accepted for %s: HTTP %d (%s); saved for retry",
+                                    request_id, result_response.status_code, result_status,
+                                )
+                        except Exception as command_error:
                             logger.error(
-                                "Guardian health check handler failed for %s: %s",
-                                request_id,
-                                handler_e,
-                                exc_info=True,
+                                "Guardian task processing failed for %s: %s",
+                                request_id, command_error, exc_info=True,
                             )
 
-                # Reset backoff after a successful poll cycle
                 backoff = 1.0
-
-                # Wait before next poll
-                sleep_time = min(poll_interval, max_backoff)
-                await asyncio.sleep(sleep_time)
+                await asyncio.sleep(min(poll_interval, max_backoff))
 
             except asyncio.CancelledError:
                 logger.info("Guardian polling watcher cancelled")

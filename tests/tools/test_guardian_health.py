@@ -10,8 +10,6 @@ import sys
 
 import pytest
 
-os.chdir("C:\\Users\\jamie\\AppData\\Local\\hermes\\hermes-agent")
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -394,3 +392,75 @@ def test_telemetry_compatibility():
     raw_result = entry.handler({"type": "SYSTEM_HEALTH_CHECK", "requestId": "telemetry-test"})
     assert isinstance(raw_result, str), \
         "Handler must return a JSON string result"
+
+
+def test_tailscale_status_parses_cli_json_shape():
+    from tools.guardian_health import _parse_tailscale_status
+    parsed = _parse_tailscale_status({"Self": {"DNSName": "nitro.example.ts.net.",
+        "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"]}})
+    assert parsed == {"ip": "100.64.0.10", "dns_name": "nitro.example.ts.net."}
+
+
+def test_tailscale_status_handles_missing_ip():
+    from tools.guardian_health import _parse_tailscale_status
+    assert _parse_tailscale_status({"Self": {"DNSName": "host.example.ts.net"}}) == {
+        "ip": "", "dns_name": "host.example.ts.net"}
+
+
+def test_task_state_save_is_atomic_and_round_trips(tmp_path, monkeypatch):
+    from tools import guardian_health
+    state_path = tmp_path / "guardian_task_state.json"
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+    expected = {"completed_requests": {"req-atomic": {"ok": True}}, "acked_requests": {}}
+    guardian_health._save_task_state(expected)
+    assert json.loads(state_path.read_text(encoding="utf-8")) == expected
+    assert list(tmp_path.glob(".guardian_task_state.json.*.tmp")) == []
+
+
+
+def test_pending_guardian_result_outbox_round_trip(tmp_path, monkeypatch):
+    from tools import guardian_health
+
+    state_path = tmp_path / "guardian_task_state.json"
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+    request_id = "123e4567-e89b-12d3-a456-426614174000"
+    result = {"ok": True, "host": "NITRO5", "checks": []}
+
+    state = guardian_health._load_task_state()
+    state.setdefault("pending_results", {})[request_id] = result
+    guardian_health._save_task_state(state)
+
+    assert guardian_health.get_pending_guardian_results()[request_id] == result
+    guardian_health.clear_pending_guardian_result(request_id)
+    assert request_id not in guardian_health.get_pending_guardian_results()
+
+
+def test_load_task_state_fails_closed_on_corrupt_file(tmp_path, monkeypatch):
+    from tools import guardian_health
+    state_path = tmp_path / "guardian_task_state.json"
+    state_path.write_text("{invalid-json", encoding="utf-8")
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+
+    with pytest.raises(RuntimeError, match="cannot be read safely"):
+        guardian_health._load_task_state()
+
+
+
+def test_completed_legacy_request_is_backfilled_into_pending_outbox(tmp_path, monkeypatch):
+    from tools import guardian_health
+
+    state_path = tmp_path / "guardian_task_state.json"
+    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
+    prior_result = {"ok": True, "host": "NITRO5", "checks": []}
+    guardian_health._save_task_state({
+        "completed_requests": {"legacy-request": prior_result},
+        "acked_requests": {},
+    })
+
+    returned = json.loads(guardian_health.handle_guardian_health_check({
+        "type": "SYSTEM_HEALTH_CHECK",
+        "requestId": "legacy-request",
+    }))
+
+    assert returned == prior_result
+    assert guardian_health.get_pending_guardian_results()["legacy-request"] == prior_result

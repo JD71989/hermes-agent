@@ -17,8 +17,8 @@ import pytest
 
 
 def _ensure_cwd():
-    """Ensure we're running from the hermes-agent directory."""
-    target = r"C:\Users\jamie\AppData\Local\hermes\hermes-agent"
+    """Ensure we're running from the hermes-agent repository directory."""
+    target = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if os.getcwd() != target:
         os.chdir(target)
 
@@ -702,3 +702,28 @@ def test_unknown_stage_rejected():
 
     result = _run_tool({"stage": "unknown_stage"})
     assert result.get("ok") is False or "error" in result
+
+
+def test_optimise_pipeline_handles_persisted_lead_dictionary():
+    from tools.bond_revenue_tool import optimise_pipeline
+    result = optimise_pipeline({"leads": {
+        "lead-1": {"qualified": True, "accepted": True, "country": "UK", "revenue": "35"},
+        "lead-2": {"qualified": False, "accepted": False, "country": "AU", "revenue": None}}})
+    assert result["summary"]["total_leads"] == 2
+    assert result["summary"]["qualified"] == 1
+    assert result["summary"]["accepted"] == 1
+    assert result["summary"]["revenue_total"] == "35"
+
+
+def test_optimise_pipeline_rejects_malformed_lead_state():
+    import pytest
+    from tools.bond_revenue_tool import optimise_pipeline
+    with pytest.raises(ValueError, match="malformed lead"):
+        optimise_pipeline({"leads": {"lead-1": "not-a-lead-record"}})
+
+
+def test_optimise_pipeline_rejects_invalid_leads_container():
+    import pytest
+    from tools.bond_revenue_tool import optimise_pipeline
+    with pytest.raises(ValueError, match="dictionary or list"):
+        optimise_pipeline({"leads": "invalid"})

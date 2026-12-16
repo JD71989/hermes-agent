@@ -14,6 +14,8 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,6 +26,7 @@ from tools.registry import registry
 from utils import env_var_enabled
 
 logger = logging.getLogger(__name__)
+_task_state_lock = threading.RLock()
 
 # ---------------------------------------------------------------------------
 # Idempotency state (persisted to HERMES_HOME)
@@ -33,29 +36,83 @@ _guardian_task_state_path = Path(get_hermes_home()) / "guardian_task_state.json"
 
 
 def _load_task_state() -> Dict[str, Any]:
-    """Load the persisted task state from disk (across restarts)."""
-    try:
+    """Load persisted task state, including results awaiting Guardian delivery."""
+    with _task_state_lock:
         if _guardian_task_state_path.exists():
-            with open(_guardian_task_state_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception as exc:
-        logger.debug("Failed to load guardian task state: %s", exc)
-    return {"completed_requests": {}, "acked_requests": {}}
+            try:
+                with open(_guardian_task_state_path, "r", encoding="utf-8") as f:
+                    state = json.load(f)
+                if not isinstance(state, dict):
+                    raise ValueError("Guardian task state must be a JSON object")
+            except Exception as exc:
+                logger.exception("Guardian task state is unreadable; refusing to discard it")
+                raise RuntimeError("Guardian task state cannot be read safely") from exc
+        else:
+            state = {}
+        state.setdefault("completed_requests", {})
+        state.setdefault("acked_requests", {})
+        state.setdefault("pending_results", {})
+        return state
 
 
 def _save_task_state(state: Dict[str, Any]) -> None:
-    """Persist the task state to disk."""
-    try:
+    """Atomically persist task state; raise if durability cannot be guaranteed."""
+    with _task_state_lock:
         _guardian_task_state_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(_guardian_task_state_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-    except Exception as exc:
-        logger.debug("Failed to save guardian task state: %s", exc)
+        temp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                dir=str(_guardian_task_state_path.parent),
+                prefix=f".{_guardian_task_state_path.name}.", suffix=".tmp",
+                delete=False) as temp_file:
+                temp_path = Path(temp_file.name)
+                json.dump(state, temp_file, ensure_ascii=False)
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+            os.replace(temp_path, _guardian_task_state_path)
+        except Exception:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove temporary Guardian state file %s", temp_path)
+            logger.exception("Failed to atomically save Guardian task state")
+            raise
+
+
+def get_pending_guardian_results() -> Dict[str, Dict[str, Any]]:
+    """Return a snapshot of results that still need Guardian delivery."""
+    with _task_state_lock:
+        return dict(_load_task_state().get("pending_results", {}))
+
+
+def clear_pending_guardian_result(request_id: str) -> None:
+    """Remove a result from the retry outbox after Guardian confirms it."""
+    with _task_state_lock:
+        state = _load_task_state()
+        if request_id in state.get("pending_results", {}):
+            state["pending_results"].pop(request_id, None)
+            _save_task_state(state)
 
 
 # ---------------------------------------------------------------------------
 # Health check implementation
 # ---------------------------------------------------------------------------
+
+
+def _parse_tailscale_status(payload: Dict[str, Any]) -> Dict[str, str]:
+    """Extract the local Tailscale identity from the CLI JSON payload."""
+    if not isinstance(payload, dict):
+        raise ValueError("Tailscale status must be a JSON object")
+    self_status = payload.get("Self")
+    if not isinstance(self_status, dict):
+        raise ValueError("Tailscale status is missing Self")
+    ips = self_status.get("TailscaleIPs")
+    if not isinstance(ips, list):
+        ips = []
+    ip_address = next((ip for ip in ips if isinstance(ip, str) and ip), "")
+    dns_name = self_status.get("DNSName")
+    return {"ip": ip_address, "dns_name": dns_name if isinstance(dns_name, str) else ""}
 
 
 def _run_health_check() -> Dict[str, Any]:
@@ -166,15 +223,14 @@ def _run_health_check() -> Dict[str, Any]:
             timeout=5,
         )
         if result.returncode == 0:
-            import json as _json
-            ts = _json.loads(result.stdout)
-            if ts.DNS and ts.DNS[0].IP:
+            ts = _parse_tailscale_status(json.loads(result.stdout))
+            if ts["ip"]:
                 checks.append(
                     {
                         "subject": "tailscale",
                         "state": "ok",
-                        "version": ts.Self.DNSName or "connected",
-                        "detail": f"Tailscale IP: {ts.DNS[0].IP}",
+                        "version": ts["dns_name"] or "connected",
+                        "detail": f"Tailscale IP: {ts['ip']}",
                     }
                 )
             else:
@@ -269,7 +325,7 @@ def _run_health_check() -> Dict[str, Any]:
         import os as _os
         try:
             # Try reading /proc/meminfo (Linux)
-            with open("/proc/meminfo", "r") as f:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
                 meminfo = f.read()
             total_kb = None
             free_kb = None
@@ -426,7 +482,7 @@ def _run_health_check() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+def _handle_guardian_health_check_locked(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
     """Handle the SYSTEM_HEALTH_CHECK command from Guardian.
 
     This is the handler called by the tool registry when Guardian posts
@@ -462,9 +518,14 @@ def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs
     # Check if this requestId has already been completed
     completed = state.get("completed_requests", {})
     if request_id in completed:
-        # Already completed - return the previously stored result
-        # This makes duplicate delivery/idempotent
+        # Already completed - return the previously stored result. Also
+        # backfill the retry outbox for requests completed by older versions
+        # before durable result delivery was introduced.
         already_completed = completed[request_id]
+        pending_results = state.setdefault("pending_results", {})
+        if request_id not in pending_results:
+            pending_results[request_id] = already_completed
+            _save_task_state(state)
         return json.dumps(already_completed)
 
     # Check if this requestId has been ACK'd but not yet completed
@@ -484,6 +545,7 @@ def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs
             "error": f"Health check execution failed: {e}",
             "failureReason": str(e),
         }
+        state.setdefault("pending_results", {})[request_id] = state["completed_requests"][request_id]
         _save_task_state(state)
         return json.dumps({"ok": False, "failureReason": f"Health check execution failed: {e}"})
 
@@ -502,11 +564,18 @@ def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs
 
     # Persist as completed for idempotency
     state.setdefault("completed_requests", {})[request_id] = response
+    state.setdefault("pending_results", {})[request_id] = response
     # Remove from acked if it was there
     state.setdefault("acked_requests", {}).pop(request_id, None)
     _save_task_state(state)
 
     return json.dumps(response)
+
+
+def handle_guardian_health_check(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+    """Serialize local task execution and state updates."""
+    with _task_state_lock:
+        return _handle_guardian_health_check_locked(args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
