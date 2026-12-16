@@ -12929,9 +12929,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         Polls ``/api/public/hermes-commands`` at a configured interval
         (``guardian.poll_interval_seconds`` from config.yaml, default 30s).
-        When ``SYSTEM_HEALTH_CHECK`` commands are returned, explicitly ACKs
-        receipt, runs the fixed read-only health check, and submits the result
-        through Guardian's ``?action=result`` contract.
+        When ``SYSTEM_HEALTH_CHECK`` commands are returned, runs and
+        durably persists the fixed read-only health check before ACK, then
+        submits the result through Guardian's ``?action=result`` contract.
 
         Results are durably queued in ``HERMES_HOME/guardian_task_state.json``
         and retried after transient delivery failures or process restarts.
