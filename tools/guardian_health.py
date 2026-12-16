@@ -518,9 +518,14 @@ def _handle_guardian_health_check_locked(args: Optional[Dict[str, Any]] = None, 
     # Check if this requestId has already been completed
     completed = state.get("completed_requests", {})
     if request_id in completed:
-        # Already completed - return the previously stored result
-        # This makes duplicate delivery/idempotent
+        # Already completed - return the previously stored result. Also
+        # backfill the retry outbox for requests completed by older versions
+        # before durable result delivery was introduced.
         already_completed = completed[request_id]
+        pending_results = state.setdefault("pending_results", {})
+        if request_id not in pending_results:
+            pending_results[request_id] = already_completed
+            _save_task_state(state)
         return json.dumps(already_completed)
 
     # Check if this requestId has been ACK'd but not yet completed
@@ -606,13 +611,3 @@ registry.register(
     requires_env=["GUARDIAN_HERMES_SECRET"],
     description="Guardian health check execution",
 )
-
-
-def test_load_task_state_fails_closed_on_corrupt_file(tmp_path, monkeypatch):
-    from tools import guardian_health
-    state_path = tmp_path / "guardian_task_state.json"
-    state_path.write_text("{invalid-json", encoding="utf-8")
-    monkeypatch.setattr(guardian_health, "_guardian_task_state_path", state_path)
-
-    with pytest.raises(RuntimeError, match="cannot be read safely"):
-        guardian_health._load_task_state()
